@@ -11,8 +11,8 @@ android {
         applicationId = "com.cake.screentranslate"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1"
+        versionCode = 2
+        versionName = "0.2"
     }
 
     buildTypes {
@@ -27,6 +27,9 @@ android {
     kotlinOptions {
         jvmTarget = "17"
     }
+    packaging {
+        resources.excludes += setOf("/META-INF/{AL2.0,LGPL2.1}", "/META-INF/DEPENDENCIES")
+    }
 }
 
 dependencies {
@@ -38,4 +41,6 @@ dependencies {
     implementation("com.google.mlkit:text-recognition-japanese:16.0.1")
     // แปลภาษาออฟไลน์ (โหลดโมเดล ja/th ครั้งแรกครั้งเดียว)
     implementation("com.google.mlkit:translate:17.0.3")
+    // ตัดคำ + คำอ่านภาษาญี่ปุ่น (พจนานุกรม IPADIC ฝังในแอป)
+    implementation("com.atilika.kuromoji:kuromoji-ipadic:0.9.0")
 }

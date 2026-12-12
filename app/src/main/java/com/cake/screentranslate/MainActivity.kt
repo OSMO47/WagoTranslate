@@ -11,6 +11,7 @@ import android.os.Bundle
 import android.provider.Settings
 import android.view.Gravity
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
@@ -19,6 +20,11 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 
 class MainActivity : ComponentActivity() {
+
+    companion object {
+        const val PREFS = "settings"
+        const val KEY_ENGLISH = "translate_english"
+    }
 
     private lateinit var status: TextView
 
@@ -67,12 +73,23 @@ class MainActivity : ComponentActivity() {
                 stopService(Intent(this@MainActivity, TranslateService::class.java))
             }
         })
+        root.addView(CheckBox(this).apply {
+            text = "แปลภาษาอังกฤษด้วย (EN→TH)"
+            isChecked = getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(KEY_ENGLISH, true)
+            setOnCheckedChangeListener { _, on ->
+                getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(KEY_ENGLISH, on).apply()
+            }
+        })
+        root.addView(Button(this).apply {
+            text = "📚 สมุดคำศัพท์ / ทบทวน"
+            setOnClickListener { startActivity(Intent(this@MainActivity, VocabActivity::class.java)) }
+        })
         root.addView(TextView(this).apply {
             textSize = 14f
             setPadding(0, pad, 0, 0)
             text = "วิธีใช้:\n" +
                 "• กดปุ่ม 訳 → แปลข้อความญี่ปุ่นบนจอ\n" +
-                "• แตะกล่องคำแปล → สลับดูต้นฉบับญี่ปุ่น\n" +
+                "• แตะกล่องคำแปล → การ์ดเรียน: คำอ่าน, คำศัพท์, ฟังเสียง, บันทึก\n" +
                 "• แตะที่ว่าง → ปิดคำแปล\n" +
                 "• ลากปุ่ม 訳 ไปวางตรงไหนก็ได้\n" +
                 "• กดปุ่ม 訳 ค้างไว้ → ปิดแอป"

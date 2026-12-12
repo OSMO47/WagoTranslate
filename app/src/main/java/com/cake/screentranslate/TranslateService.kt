@@ -30,7 +30,11 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
+import android.speech.tts.TextToSpeech
 import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.Space
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
@@ -53,6 +57,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withContext
+import java.util.Locale
 import kotlin.coroutines.resume
 import kotlin.math.abs
 
@@ -64,6 +70,7 @@ class TranslateService : Service() {
         private const val ACTION_STOP = "com.cake.screentranslate.STOP"
         private const val CHANNEL_ID = "screen_translate"
         private const val NOTIF_ID = 1
+        private val ENGLISH = Regex("[A-Za-z]{2,}")
         private val JAPANESE = Regex("[\\u3040-\\u30ff\\u3400-\\u4dbf\\u4e00-\\u9fff\\uff66-\\uff9f]")
     }
 
@@ -89,15 +96,16 @@ class TranslateService : Service() {
     private val recognizer: TextRecognizer by lazy {
         TextRecognition.getClient(JapaneseTextRecognizerOptions.Builder().build())
     }
-    private val translator: Translator by lazy {
-        Translation.getClient(
-            TranslatorOptions.Builder()
-                .setSourceLanguage(TranslateLanguage.JAPANESE)
-                .setTargetLanguage(TranslateLanguage.THAI)
-                .build()
-        )
-    }
+    private fun makeTranslator(from: String, to: String): Translator = Translation.getClient(
+        TranslatorOptions.Builder().setSourceLanguage(from).setTargetLanguage(to).build()
+    )
+    private val jaTh by lazy { makeTranslator(TranslateLanguage.JAPANESE, TranslateLanguage.THAI) }
+    private val enTh by lazy { makeTranslator(TranslateLanguage.ENGLISH, TranslateLanguage.THAI) }
+    private val jaEn by lazy { makeTranslator(TranslateLanguage.JAPANESE, TranslateLanguage.ENGLISH) }
     private var modelReady = false
+
+    private var tts: TextToSpeech? = null
+    private var ttsReady = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -224,14 +232,26 @@ class TranslateService : Service() {
     // ---------- โมเดลแปล ----------
 
     private fun prepareModel() {
-        toast("กำลังเตรียมโมเดลแปล ญี่ปุ่น→ไทย (ครั้งแรกโหลดราว 60MB)")
-        translator.downloadModelIfNeeded(DownloadConditions.Builder().build())
-            .addOnSuccessListener {
+        toast("กำลังเตรียมโมเดลแปล ญี่ปุ่น/อังกฤษ→ไทย (ครั้งแรกโหลดราว 90MB)")
+        val cond = DownloadConditions.Builder().build()
+        scope.launch {
+            try {
+                jaTh.downloadModelIfNeeded(cond).await()
+                enTh.downloadModelIfNeeded(cond).await()
+                jaEn.downloadModelIfNeeded(cond).await()
                 modelReady = true
                 toast("พร้อมแปลแล้ว ✓")
+            } catch (e: Exception) {
+                toast("โหลดโมเดลไม่สำเร็จ: ต่อเน็ตแล้วเปิดแอปใหม่")
             }
-            .addOnFailureListener { toast("โหลดโมเดลไม่สำเร็จ: ต่อเน็ตแล้วลองใหม่") }
+        }
+        // โหลดพจนานุกรมตัดคำล่วงหน้า
+        scope.launch(Dispatchers.Default) { try { JpText.init() } catch (_: Exception) {} }
+        tts = TextToSpeech(applicationContext) { status -> ttsReady = status == TextToSpeech.SUCCESS }
     }
+
+    private fun englishEnabled() =
+        getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE).getBoolean(MainActivity.KEY_ENGLISH, true)
 
     // ---------- ขั้นตอนแปล ----------
 
@@ -243,6 +263,7 @@ class TranslateService : Service() {
         }
         busy = true
         bubble?.visibility = View.INVISIBLE
+        val withEnglish = englishEnabled()
         scope.launch {
             try {
                 val resized = resizeIfNeeded()
@@ -256,13 +277,17 @@ class TranslateService : Service() {
                 val items = mutableListOf<Item>()
                 for (block in text.textBlocks) {
                     val box = block.boundingBox ?: continue
-                    val jp = block.lines.joinToString("") { it.text }.trim()
-                    if (!JAPANESE.containsMatchIn(jp)) continue
-                    val th = try { translator.translate(jp).await() } catch (e: Exception) { "(แปลไม่ได้)" }
-                    items += Item(box, jp, th)
+                    val item = if (JAPANESE.containsMatchIn(block.text)) {
+                        val jp = block.lines.joinToString("") { it.text }.trim()
+                        Item(box, jp, translate(jaTh, jp), "ja")
+                    } else if (withEnglish && ENGLISH.containsMatchIn(block.text)) {
+                        val en = block.lines.joinToString(" ") { it.text }.trim()
+                        Item(box, en, translate(enTh, en), "en")
+                    } else null
+                    if (item != null) items += item
                 }
                 bmp.recycle()
-                if (items.isEmpty()) toast("ไม่เจอข้อความภาษาญี่ปุ่นบนจอ")
+                if (items.isEmpty()) toast("ไม่เจอข้อความที่แปลได้บนจอ")
                 else showResults(items)
             } catch (e: Exception) {
                 toast("เกิดข้อผิดพลาด: ${e.message}")
@@ -273,7 +298,10 @@ class TranslateService : Service() {
         }
     }
 
-    private data class Item(val box: Rect, val jp: String, val th: String)
+    private suspend fun translate(t: Translator, text: String): String =
+        try { t.translate(text).await() } catch (e: Exception) { "(แปลไม่ได้)" }
+
+    private data class Item(val box: Rect, val text: String, val th: String, val lang: String)
 
     // ---------- หน้าต่างลอย ----------
 
@@ -346,6 +374,7 @@ class TranslateService : Service() {
     private fun showResults(items: List<Item>) {
         removeResults()
         bubble?.visibility = View.INVISIBLE
+        detailView = null
         val root = FrameLayout(this).apply {
             setBackgroundColor(Color.argb(60, 0, 0, 0))
             setOnClickListener { removeResults() }
@@ -384,17 +413,134 @@ class TranslateService : Service() {
                         setColor(Color.argb(235, 20, 24, 40))
                         setStroke(dp(1f), Color.argb(255, 255, 200, 80))
                     }
-                    var showingJp = false
-                    setOnClickListener { _ ->
-                        showingJp = !showingJp
-                        text = if (showingJp) item.jp else item.th
-                    }
+                    setOnClickListener { showDetail(item, root) }
                 }
                 val w = maxOf(box.width() + dp(12f), minW)
                 val p = FrameLayout.LayoutParams(w, FrameLayout.LayoutParams.WRAP_CONTENT)
                 p.leftMargin = (box.left - loc[0] - dp(6f)).coerceAtLeast(0)
                 p.topMargin = (box.top - loc[1] - dp(3f)).coerceAtLeast(0)
                 root.addView(tv, p)
+            }
+        }
+    }
+
+    // ---------- การ์ดเรียน (แตะกล่องคำแปล) ----------
+
+    private var detailView: View? = null
+
+    private fun chip(label: String, onClick: () -> Unit) = TextView(this).apply {
+        text = label
+        textSize = 14f
+        setTextColor(Color.WHITE)
+        setPadding(dp(10f), dp(6f), dp(10f), dp(6f))
+        background = GradientDrawable().apply {
+            cornerRadius = dp(14f).toFloat()
+            setColor(Color.argb(255, 60, 70, 110))
+        }
+        setOnClickListener { onClick() }
+    }
+
+    private fun label(t: String, size: Float, color: Int) = TextView(this).apply {
+        text = t
+        textSize = size
+        setTextColor(color)
+        setPadding(0, dp(4f), 0, dp(4f))
+        setTextIsSelectable(false)
+    }
+
+    private fun speak(text: String, lang: String) {
+        val t = tts
+        if (t == null || !ttsReady) { toast("ระบบเสียงยังไม่พร้อม"); return }
+        val r = t.setLanguage(if (lang == "ja") Locale.JAPANESE else Locale.US)
+        if (r == TextToSpeech.LANG_MISSING_DATA || r == TextToSpeech.LANG_NOT_SUPPORTED) {
+            toast("ยังไม่มีเสียงภาษานี้: ติดตั้งใน ตั้งค่า > การแปลงข้อความเป็นเสียง")
+            return
+        }
+        t.speak(text, TextToSpeech.QUEUE_FLUSH, null, "say")
+    }
+
+    private fun saveEntry(e: VocabStore.Entry) {
+        toast(if (VocabStore.add(applicationContext, e)) "บันทึกลงสมุดคำศัพท์แล้ว ⭐" else "มีในสมุดแล้ว")
+    }
+
+    private fun showDetail(item: Item, root: FrameLayout) {
+        detailView?.let { root.removeView(it) }
+        val gold = Color.argb(255, 255, 200, 80)
+        val soft = Color.argb(255, 190, 200, 225)
+
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14f), dp(10f), dp(14f), dp(14f))
+        }
+        val scroll = ScrollView(this).apply {
+            background = GradientDrawable().apply {
+                cornerRadii = floatArrayOf(
+                    dp(14f).toFloat(), dp(14f).toFloat(), dp(14f).toFloat(), dp(14f).toFloat(), 0f, 0f, 0f, 0f
+                )
+                setColor(Color.argb(245, 18, 20, 34))
+                setStroke(dp(1f), gold)
+            }
+            isClickable = true // กันไม่ให้แตะทะลุไปปิด overlay
+            addView(content)
+        }
+
+        var readingText = ""
+        val buttons = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(chip("🔊 ฟัง") { speak(item.text, item.lang) })
+            addView(Space(this@TranslateService).apply { minimumWidth = dp(8f) })
+            addView(chip("⭐ บันทึก") {
+                saveEntry(VocabStore.Entry(item.text, readingText, item.th, item.lang, "sentence"))
+            })
+            addView(Space(this@TranslateService).apply { minimumWidth = dp(8f) })
+            addView(chip("✕") { root.removeView(scroll); detailView = null })
+        }
+        content.addView(buttons)
+        content.addView(label(item.text, 19f, Color.WHITE))
+        val readingView = label(if (item.lang == "ja") "กำลังวิเคราะห์คำอ่าน…" else "", 15f, gold)
+        if (item.lang == "ja") content.addView(readingView)
+        content.addView(label("🇹🇭 ${item.th}", 16f, Color.WHITE))
+        val enView = label("", 14f, soft)
+        if (item.lang == "ja") content.addView(enView)
+        val wordsBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        content.addView(wordsBox)
+
+        val h = (root.height * 0.5f).toInt().coerceAtLeast(dp(220f))
+        val p = FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, h, Gravity.BOTTOM)
+        root.addView(scroll, p)
+        detailView = scroll
+
+        if (item.lang != "ja") return
+        scope.launch {
+            try {
+                val (furi, words) = withContext(Dispatchers.Default) {
+                    JpText.furigana(item.text) to JpText.contentWords(item.text)
+                }
+                readingText = furi
+                readingView.text = furi
+                enView.text = "🇬🇧 " + translate(jaEn, item.text)
+                if (words.isNotEmpty()) {
+                    wordsBox.addView(label("คำศัพท์ในประโยค", 14f, soft))
+                }
+                for (w in words) {
+                    val meaning = translate(jaTh, w.base)
+                    val row = LinearLayout(this@TranslateService).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        setPadding(0, dp(3f), 0, dp(3f))
+                    }
+                    val readPart = if (w.reading != w.base) "【${w.reading}】" else ""
+                    row.addView(label("${w.base} $readPart · ${w.pos}\n= $meaning", 15f, Color.WHITE),
+                        LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                    row.addView(chip("🔊") { speak(w.base, "ja") })
+                    row.addView(Space(this@TranslateService).apply { minimumWidth = dp(6f) })
+                    row.addView(chip("⭐") {
+                        saveEntry(VocabStore.Entry(w.base, w.reading, meaning, "ja", "word"))
+                    })
+                    wordsBox.addView(row)
+                }
+            } catch (e: Exception) {
+                readingView.text = "(วิเคราะห์คำไม่ได้)"
             }
         }
     }
@@ -448,7 +594,8 @@ class TranslateService : Service() {
             captureThread.quitSafely()
         }
         try { recognizer.close() } catch (_: Exception) {}
-        try { translator.close() } catch (_: Exception) {}
+        for (t in listOf(jaTh, enTh, jaEn)) try { t.close() } catch (_: Exception) {}
+        tts?.shutdown()
         super.onDestroy()
     }
 }
