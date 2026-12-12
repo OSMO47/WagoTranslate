@@ -11,8 +11,8 @@ android {
         applicationId = "com.cake.screentranslate"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "0.2"
+        versionCode = 3
+        versionName = "0.3"
     }
 
     buildTypes {
@@ -43,4 +43,7 @@ dependencies {
     implementation("com.google.mlkit:translate:17.0.3")
     // ตัดคำ + คำอ่านภาษาญี่ปุ่น (พจนานุกรม IPADIC ฝังในแอป)
     implementation("com.atilika.kuromoji:kuromoji-ipadic:0.9.0")
+    // Gemini Nano ในเครื่อง (ML Kit GenAI Prompt API)
+    implementation("com.google.mlkit:genai-prompt:1.0.0")
+    implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
 }

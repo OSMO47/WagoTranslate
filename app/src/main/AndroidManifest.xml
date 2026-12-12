@@ -33,6 +33,11 @@
             android:exported="false"
             android:label="สมุดคำศัพท์" />
 
+        <activity
+            android:name=".EngineTestActivity"
+            android:exported="false"
+            android:label="ทดสอบตัวแปล" />
+
         <service
             android:name=".TranslateService"
             android:exported="false"

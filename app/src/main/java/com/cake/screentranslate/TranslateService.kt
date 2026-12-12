@@ -6,12 +6,16 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.PixelFormat
 import android.graphics.Rect
+import android.graphics.RectF
 import android.graphics.drawable.GradientDrawable
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
@@ -24,13 +28,13 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
+import android.speech.tts.TextToSpeech
 import android.util.DisplayMetrics
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
-import android.speech.tts.TextToSpeech
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -40,20 +44,18 @@ import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.IntentCompat
-import com.google.mlkit.common.model.DownloadConditions
-import com.google.mlkit.nl.translate.TranslateLanguage
-import com.google.mlkit.nl.translate.Translation
-import com.google.mlkit.nl.translate.Translator
-import com.google.mlkit.nl.translate.TranslatorOptions
 import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.Text
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.TextRecognizer
 import com.google.mlkit.vision.text.japanese.JapaneseTextRecognizerOptions
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.tasks.await
@@ -72,40 +74,47 @@ class TranslateService : Service() {
         private const val NOTIF_ID = 1
         private val ENGLISH = Regex("[A-Za-z]{2,}")
         private val JAPANESE = Regex("[\\u3040-\\u30ff\\u3400-\\u4dbf\\u4e00-\\u9fff\\uff66-\\uff9f]")
+        private val GOLD = Color.argb(255, 255, 200, 80)
+        private val SOFT = Color.argb(255, 190, 200, 225)
     }
 
     private val main = Handler(Looper.getMainLooper())
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private lateinit var wm: WindowManager
+    private lateinit var tr: Translators
 
+    // ---- จับภาพ ----
     private var projection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var reader: ImageReader? = null
     private val captureThread = HandlerThread("capture").apply { start() }
     private val captureHandler = Handler(captureThread.looper)
-
-    // เก็บเฟรมล่าสุดไว้เสมอ (หน้าจอนิ่งจะไม่มีเฟรมใหม่ส่งมา)
     private var latestImage: Image? = null
     private val imageLock = Any()
-
-    private var bubble: TextView? = null
-    private var bubbleParams: WindowManager.LayoutParams? = null
-    private var resultView: FrameLayout? = null
-    private var busy = false
 
     private val recognizer: TextRecognizer by lazy {
         TextRecognition.getClient(JapaneseTextRecognizerOptions.Builder().build())
     }
-    private fun makeTranslator(from: String, to: String): Translator = Translation.getClient(
-        TranslatorOptions.Builder().setSourceLanguage(from).setTargetLanguage(to).build()
-    )
-    private val jaTh by lazy { makeTranslator(TranslateLanguage.JAPANESE, TranslateLanguage.THAI) }
-    private val enTh by lazy { makeTranslator(TranslateLanguage.ENGLISH, TranslateLanguage.THAI) }
-    private val jaEn by lazy { makeTranslator(TranslateLanguage.JAPANESE, TranslateLanguage.ENGLISH) }
-    private var modelReady = false
+
+    // ---- UI ลอย ----
+    private var bubble: TextView? = null
+    private var bubbleParams: WindowManager.LayoutParams? = null
+    private var boxesView: FrameLayout? = null
+    private var cardView: View? = null
+    private var menuView: View? = null
+    private var selectView: View? = null
+    private var subtitleView: TextView? = null
+    private var busy = false
+
+    // ---- Realtime ----
+    private var region: Rect? = null
+    private var realtimeJob: Job? = null
+    private var lastItem: Item? = null
 
     private var tts: TextToSpeech? = null
     private var ttsReady = false
+
+    data class Item(val box: Rect, val text: String, var th: String, val lang: String)
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -123,15 +132,14 @@ class TranslateService : Service() {
             return START_NOT_STICKY
         }
 
-        // ต้องขึ้น foreground ก่อนขอ MediaProjection (Android 10+ / 14+)
         ServiceCompat.startForeground(
             this, NOTIF_ID, buildNotification(),
             if (Build.VERSION.SDK_INT >= 29) ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION else 0
         )
 
         wm = getSystemService(WindowManager::class.java)
-        val mpm = getSystemService(MediaProjectionManager::class.java)
-        val proj = mpm.getMediaProjection(code, data)
+        tr = Translators(applicationContext)
+        val proj = getSystemService(MediaProjectionManager::class.java).getMediaProjection(code, data)
         if (proj == null) {
             stopSelf()
             return START_NOT_STICKY
@@ -145,11 +153,16 @@ class TranslateService : Service() {
 
         setupCapture()
         showBubble()
-        prepareModel()
+        toast("กำลังเตรียมตัวแปล… (ครั้งแรกต้องโหลดโมเดล)")
+        scope.launch { tr.prepare { toast(it) } }
+        scope.launch(Dispatchers.Default) { try { JpText.init() } catch (_: Exception) {} }
+        tts = TextToSpeech(applicationContext) { ttsReady = it == TextToSpeech.SUCCESS }
         return START_NOT_STICKY
     }
 
-    // ---------- จับภาพหน้าจอ ----------
+    // =====================================================================
+    // จับภาพหน้าจอ
+    // =====================================================================
 
     private fun screenSize(): Pair<Int, Int> {
         return if (Build.VERSION.SDK_INT >= 30) {
@@ -167,7 +180,8 @@ class TranslateService : Service() {
     private fun newReader(w: Int, h: Int): ImageReader {
         val r = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
         r.setOnImageAvailableListener({ rd ->
-            val img = try { rd.acquireLatestImage() } catch (e: Exception) { null } ?: return@setOnImageAvailableListener
+            val img = try { rd.acquireLatestImage() } catch (e: Exception) { null }
+                ?: return@setOnImageAvailableListener
             synchronized(imageLock) {
                 latestImage?.close()
                 latestImage = img
@@ -186,7 +200,7 @@ class TranslateService : Service() {
         )
     }
 
-    /** ถ้าหมุนจอ (เกมแนวนอน) ให้ปรับขนาด virtual display ตาม คืนค่า true ถ้ามีการปรับ */
+    /** ถ้าหมุนจอ ปรับขนาด virtual display ตาม */
     private fun resizeIfNeeded(): Boolean {
         val (w, h) = screenSize()
         val r = reader ?: return false
@@ -195,6 +209,7 @@ class TranslateService : Service() {
         virtualDisplay?.resize(w, h, resources.displayMetrics.densityDpi)
         virtualDisplay?.surface = nr.surface
         reader = nr
+        region = null // พื้นที่เดิมใช้ไม่ได้แล้วหลังหมุนจอ
         captureHandler.post {
             synchronized(imageLock) {
                 latestImage?.close()
@@ -207,9 +222,7 @@ class TranslateService : Service() {
 
     private suspend fun grabBitmap(): Bitmap? = suspendCancellableCoroutine { cont ->
         captureHandler.post {
-            val bmp = synchronized(imageLock) {
-                latestImage?.let { imageToBitmap(it) }
-            }
+            val bmp = synchronized(imageLock) { latestImage?.let { imageToBitmap(it) } }
             cont.resume(bmp)
         }
     }
@@ -229,86 +242,219 @@ class TranslateService : Service() {
         null
     }
 
-    // ---------- โมเดลแปล ----------
-
-    private fun prepareModel() {
-        toast("กำลังเตรียมโมเดลแปล ญี่ปุ่น/อังกฤษ→ไทย (ครั้งแรกโหลดราว 90MB)")
-        val cond = DownloadConditions.Builder().build()
-        scope.launch {
-            try {
-                jaTh.downloadModelIfNeeded(cond).await()
-                enTh.downloadModelIfNeeded(cond).await()
-                jaEn.downloadModelIfNeeded(cond).await()
-                modelReady = true
-                toast("พร้อมแปลแล้ว ✓")
-            } catch (e: Exception) {
-                toast("โหลดโมเดลไม่สำเร็จ: ต่อเน็ตแล้วเปิดแอปใหม่")
-            }
-        }
-        // โหลดพจนานุกรมตัดคำล่วงหน้า
-        scope.launch(Dispatchers.Default) { try { JpText.init() } catch (_: Exception) {} }
-        tts = TextToSpeech(applicationContext) { status -> ttsReady = status == TextToSpeech.SUCCESS }
+    private fun crop(bmp: Bitmap, r: Rect): Bitmap? {
+        val c = Rect(r)
+        if (!c.intersect(0, 0, bmp.width, bmp.height) || c.width() < 8 || c.height() < 8) return null
+        return Bitmap.createBitmap(bmp, c.left, c.top, c.width(), c.height())
     }
 
-    private fun englishEnabled() =
-        getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE).getBoolean(MainActivity.KEY_ENGLISH, true)
+    /** OCR แล้วคืนรายการข้อความ (ตำแหน่งเป็นพิกัดจอ) */
+    private suspend fun recognize(bmp: Bitmap, offsetX: Int, offsetY: Int): List<Item> {
+        val text: Text = recognizer.process(InputImage.fromBitmap(bmp, 0)).await()
+        val withEnglish = Settings.english(this)
+        val out = mutableListOf<Item>()
+        for (block in text.textBlocks) {
+            val b = block.boundingBox ?: continue
+            val box = Rect(b.left + offsetX, b.top + offsetY, b.right + offsetX, b.bottom + offsetY)
+            if (JAPANESE.containsMatchIn(block.text)) {
+                val jp = block.lines.joinToString("") { it.text }.trim()
+                out += Item(box, jp, "", "ja")
+            } else if (withEnglish && ENGLISH.containsMatchIn(block.text)) {
+                val en = block.lines.joinToString(" ") { it.text }.trim()
+                out += Item(box, en, "", "en")
+            }
+        }
+        return out
+    }
 
-    // ---------- ขั้นตอนแปล ----------
+    // =====================================================================
+    // โหมดแปลครั้งเดียว (ทั้งจอ หรือ เฉพาะพื้นที่)
+    // =====================================================================
 
-    private fun runTranslate() {
+    private fun translateOnce(area: Rect?) {
         if (busy) return
-        if (!modelReady) {
-            toast("โมเดลแปลยังโหลดไม่เสร็จ รอสักครู่")
+        if (!tr.mlkitReady) {
+            toast("ตัวแปลยังไม่พร้อม รอสักครู่")
             return
         }
         busy = true
+        removeBoxes()
         bubble?.visibility = View.INVISIBLE
-        val withEnglish = englishEnabled()
         scope.launch {
             try {
                 val resized = resizeIfNeeded()
-                delay(if (resized) 600 else 250) // รอให้เฟรมใหม่ (ไม่มีปุ่ม) มาถึง
-                val bmp = grabBitmap()
-                if (bmp == null) {
-                    toast("จับภาพไม่ได้ ลองอีกครั้ง")
+                delay(if (resized) 600 else 250)
+                val full = grabBitmap() ?: run { toast("จับภาพไม่ได้ ลองอีกครั้ง"); return@launch }
+                val part = if (area != null) crop(full, area) else full
+                if (part == null) { toast("พื้นที่ที่เลือกไม่ถูกต้อง"); return@launch }
+                val items = recognize(part, area?.left ?: 0, area?.top ?: 0)
+                if (part !== full) part.recycle()
+                full.recycle()
+                if (items.isEmpty()) {
+                    toast("ไม่เจอข้อความที่แปลได้")
                     return@launch
                 }
-                val text = recognizer.process(InputImage.fromBitmap(bmp, 0)).await()
-                val items = mutableListOf<Item>()
-                for (block in text.textBlocks) {
-                    val box = block.boundingBox ?: continue
-                    val item = if (JAPANESE.containsMatchIn(block.text)) {
-                        val jp = block.lines.joinToString("") { it.text }.trim()
-                        Item(box, jp, translate(jaTh, jp), "ja")
-                    } else if (withEnglish && ENGLISH.containsMatchIn(block.text)) {
-                        val en = block.lines.joinToString(" ") { it.text }.trim()
-                        Item(box, en, translate(enTh, en), "en")
-                    } else null
-                    if (item != null) items += item
-                }
-                bmp.recycle()
-                if (items.isEmpty()) toast("ไม่เจอข้อความที่แปลได้บนจอ")
-                else showResults(items)
+                for (it in items) it.th = tr.fast(it.text, it.lang)
+                lastItem = items.maxByOrNull { it.text.length }
+                showBoxes(items)
             } catch (e: Exception) {
                 toast("เกิดข้อผิดพลาด: ${e.message}")
             } finally {
                 busy = false
-                if (resultView == null) bubble?.visibility = View.VISIBLE
+                if (boxesView == null) bubble?.visibility = View.VISIBLE
             }
         }
     }
 
-    private suspend fun translate(t: Translator, text: String): String =
-        try { t.translate(text).await() } catch (e: Exception) { "(แปลไม่ได้)" }
+    // =====================================================================
+    // โหมด Realtime (เฝ้าพื้นที่ที่เลือก แปลอัตโนมัติเมื่อข้อความเปลี่ยน)
+    // =====================================================================
 
-    private data class Item(val box: Rect, val text: String, val th: String, val lang: String)
+    private fun startRealtime() {
+        val area = region ?: run {
+            selectRegion { startRealtime() }
+            return
+        }
+        if (!tr.mlkitReady) {
+            toast("ตัวแปลยังไม่พร้อม รอสักครู่")
+            return
+        }
+        stopRealtime()
+        removeBoxes()
+        showSubtitle(area, "⚡ Realtime เริ่มแล้ว: รอข้อความ…")
+        bubble?.text = "⚡"
+        realtimeJob = scope.launch {
+            var prevHash: LongArray? = null
+            var doneHash: LongArray? = null
+            var lastText = ""
+            while (isActive) {
+                delay(700)
+                if (resizeIfNeeded()) {
+                    toast("หมุนจอแล้ว เลือกพื้นที่ใหม่อีกครั้ง")
+                    stopRealtime()
+                    break
+                }
+                val full = grabBitmap() ?: continue
+                val part = crop(full, area)
+                full.recycle()
+                if (part == null) continue
+                val h = aHash(part)
+                // รอให้ภาพนิ่ง 1 รอบ (ข้อความพิมพ์ทีละตัวจะได้ไม่แปลครึ่งๆ)
+                val stable = prevHash != null && hamming(h, prevHash!!) <= 4
+                prevHash = h
+                val changed = doneHash == null || hamming(h, doneHash!!) > 6
+                if (!stable || !changed) { part.recycle(); continue }
+                doneHash = h
+                val items = try { recognize(part, area.left, area.top) } catch (e: Exception) { emptyList() }
+                part.recycle()
+                if (items.isEmpty()) continue
+                val lang = if (items.any { it.lang == "ja" }) "ja" else "en"
+                val joined = items.filter { it.lang == lang }
+                    .joinToString(if (lang == "ja") "" else " ") { it.text }
+                if (joined == lastText) continue
+                lastText = joined
+                val item = Item(Rect(area), joined, tr.fast(joined, lang), lang)
+                lastItem = item
+                subtitleView?.text = item.th
+                // เกลาคำแปลด้วย AI ถ้ามี (ไม่บล็อกลูป)
+                launch {
+                    val q = tr.quality(joined, lang)
+                    if (q != null && lastText == joined) {
+                        item.th = q
+                        subtitleView?.text = "✨ $q"
+                    }
+                }
+            }
+        }
+        toast("Realtime เปิดแล้ว · แตะ ⚡ = การ์ดเรียน · กดค้าง = เมนู")
+    }
 
-    // ---------- หน้าต่างลอย ----------
+    private fun stopRealtime() {
+        realtimeJob?.cancel()
+        realtimeJob = null
+        removeSubtitle()
+        bubble?.text = "訳"
+    }
 
-    private fun overlayType() = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+    /** average hash 16x16 (256 bit) ไว้ตรวจว่าภาพเปลี่ยนไหม */
+    private fun aHash(b: Bitmap): LongArray {
+        val s = Bitmap.createScaledBitmap(b, 16, 16, true)
+        val px = IntArray(256)
+        s.getPixels(px, 0, 16, 0, 0, 16, 16)
+        if (s !== b) s.recycle()
+        val g = IntArray(256) { i ->
+            val c = px[i]
+            ((c shr 16 and 0xff) * 30 + (c shr 8 and 0xff) * 59 + (c and 0xff) * 11) / 100
+        }
+        val avg = g.average()
+        val out = LongArray(4)
+        for (i in 0 until 256) if (g[i] > avg) out[i / 64] = out[i / 64] or (1L shl (i % 64))
+        return out
+    }
+
+    private fun hamming(a: LongArray, b: LongArray): Int =
+        (0 until 4).sumOf { java.lang.Long.bitCount(a[it] xor b[it]) }
+
+    // =====================================================================
+    // หน้าต่างลอย: พื้นฐาน
+    // =====================================================================
 
     private fun dp(v: Float) =
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, resources.displayMetrics).toInt()
+
+    private fun overlayParams(
+        w: Int, h: Int, touchable: Boolean = true
+    ): WindowManager.LayoutParams {
+        var flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+            WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+        if (!touchable) flags = flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        return WindowManager.LayoutParams(
+            w, h, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, flags, PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            if (Build.VERSION.SDK_INT >= 28) {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
+    }
+
+    private fun fullParams() = overlayParams(
+        WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT
+    )
+
+    private fun safeRemove(v: View?) {
+        v?.let { try { wm.removeView(it) } catch (_: Exception) {} }
+    }
+
+    private fun rounded(color: Int, radius: Float, stroke: Int? = null) = GradientDrawable().apply {
+        cornerRadius = dp(radius).toFloat()
+        setColor(color)
+        if (stroke != null) setStroke(dp(1f), stroke)
+    }
+
+    private fun label(t: String, size: Float, color: Int) = TextView(this).apply {
+        text = t
+        textSize = size
+        setTextColor(color)
+        setPadding(0, dp(4f), 0, dp(4f))
+    }
+
+    private fun chip(text: String, onClick: () -> Unit) = TextView(this).apply {
+        this.text = text
+        textSize = 14f
+        setTextColor(Color.WHITE)
+        setPadding(dp(10f), dp(6f), dp(10f), dp(6f))
+        background = rounded(Color.argb(255, 60, 70, 110), 14f)
+        setOnClickListener { onClick() }
+    }
+
+    private fun gap(w: Float) = Space(this).apply { minimumWidth = dp(w) }
+
+    // =====================================================================
+    // ปุ่มลอย + เมนู
+    // =====================================================================
 
     @SuppressLint("ClickableViewAccessibility")
     private fun showBubble() {
@@ -324,29 +470,22 @@ class TranslateService : Service() {
                 setStroke(dp(2f), Color.WHITE)
             }
         }
-        val lp = WindowManager.LayoutParams(
-            size, size, overlayType(),
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-            PixelFormat.TRANSLUCENT
-        ).apply {
-            gravity = Gravity.TOP or Gravity.START
+        val lp = overlayParams(size, size).apply {
             x = dp(8f)
             y = dp(160f)
         }
-
         var downX = 0f; var downY = 0f; var startX = 0; var startY = 0
         var moved = false; var longFired = false
         val longPress = Runnable {
             longFired = true
-            toast("ปิดตัวแปลหน้าจอแล้ว")
-            stopSelf()
+            showMenu()
         }
         tv.setOnTouchListener { _, e ->
             when (e.action) {
                 MotionEvent.ACTION_DOWN -> {
                     downX = e.rawX; downY = e.rawY; startX = lp.x; startY = lp.y
                     moved = false; longFired = false
-                    main.postDelayed(longPress, 900)
+                    main.postDelayed(longPress, 550)
                 }
                 MotionEvent.ACTION_MOVE -> {
                     val dx = e.rawX - downX; val dy = e.rawY - downY
@@ -361,7 +500,7 @@ class TranslateService : Service() {
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     main.removeCallbacks(longPress)
-                    if (!moved && !longFired && e.action == MotionEvent.ACTION_UP) runTranslate()
+                    if (!moved && !longFired && e.action == MotionEvent.ACTION_UP) onBubbleTap()
                 }
             }
             true
@@ -371,82 +510,212 @@ class TranslateService : Service() {
         bubbleParams = lp
     }
 
-    private fun showResults(items: List<Item>) {
-        removeResults()
-        bubble?.visibility = View.INVISIBLE
-        detailView = null
-        val root = FrameLayout(this).apply {
-            setBackgroundColor(Color.argb(60, 0, 0, 0))
-            setOnClickListener { removeResults() }
+    private fun onBubbleTap() {
+        if (realtimeJob != null) {
+            lastItem?.let { showCard(it) } ?: toast("ยังไม่มีข้อความ")
+        } else {
+            translateOnce(null)
         }
-        val lp = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT,
-            overlayType(),
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-            PixelFormat.TRANSLUCENT
-        ).apply {
-            gravity = Gravity.TOP or Gravity.START
-            if (Build.VERSION.SDK_INT >= 28) {
-                layoutInDisplayCutoutMode =
-                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+    }
+
+    private fun showMenu() {
+        safeRemove(menuView)
+        val root = FrameLayout(this).apply {
+            setBackgroundColor(Color.argb(80, 0, 0, 0))
+            setOnClickListener { safeRemove(this); menuView = null }
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12f), dp(10f), dp(12f), dp(10f))
+            background = rounded(Color.argb(245, 18, 20, 34), 14f, GOLD)
+            isClickable = true
+        }
+        fun item(t: String, action: () -> Unit) {
+            box.addView(label(t, 17f, Color.WHITE).apply {
+                setPadding(dp(8f), dp(10f), dp(24f), dp(10f))
+                setOnClickListener { safeRemove(root); menuView = null; action() }
+            })
+        }
+        box.addView(label("ตัวแปล: ${tr.engineLabel()}", 13f, SOFT).apply { setPadding(dp(8f), 0, 0, dp(4f)) })
+        item("📱 แปลทั้งจอ") { stopRealtime(); translateOnce(null) }
+        item("✂️ ลากเลือกพื้นที่แปล") { stopRealtime(); selectRegion { translateOnce(region) } }
+        if (realtimeJob == null) {
+            item("⚡ Realtime (เลือกพื้นที่)") { selectRegion { startRealtime() } }
+            if (region != null) item("⚡ Realtime พื้นที่เดิม") { startRealtime() }
+        } else {
+            item("⏸ หยุด Realtime") { stopRealtime() }
+        }
+        lastItem?.let { li -> item("📖 การ์ดเรียน (ล่าสุด)") { showCard(li) } }
+        item("📚 สมุดคำศัพท์") {
+            startActivity(Intent(this, VocabActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        }
+        item("⏹ ปิดตัวแปล") { stopSelf() }
+
+        val bp = bubbleParams
+        val p = FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT
+        )
+        p.leftMargin = ((bp?.x ?: 0) + dp(56f)).coerceAtMost(screenSize().first - dp(240f)).coerceAtLeast(0)
+        p.topMargin = ((bp?.y ?: 0) - dp(40f)).coerceAtLeast(dp(24f))
+        root.addView(box, p)
+        wm.addView(root, fullParams())
+        menuView = root
+    }
+
+    // =====================================================================
+    // ลากเลือกพื้นที่
+    // =====================================================================
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun selectRegion(then: () -> Unit) {
+        safeRemove(selectView)
+        removeBoxes()
+        bubble?.visibility = View.INVISIBLE
+        val paintFill = Paint().apply { color = Color.argb(60, 255, 200, 80) }
+        val paintLine = Paint().apply {
+            color = GOLD; style = Paint.Style.STROKE; strokeWidth = dp(2f).toFloat()
+        }
+        var sx = 0f; var sy = 0f; var ex = 0f; var ey = 0f; var dragging = false
+        val origin = IntArray(2)
+        val v = object : View(this) {
+            override fun onDraw(c: Canvas) {
+                c.drawColor(Color.argb(110, 0, 0, 0))
+                if (dragging) {
+                    val r = RectF(minOf(sx, ex), minOf(sy, ey), maxOf(sx, ex), maxOf(sy, ey))
+                    c.drawRect(r, paintFill)
+                    c.drawRect(r, paintLine)
+                }
             }
         }
-        wm.addView(root, lp)
-        resultView = root
+        val hint = label("ลากกรอบรอบข้อความ (แตะเฉยๆ = ยกเลิก)", 16f, Color.WHITE).apply {
+            gravity = Gravity.CENTER
+            setPadding(dp(12f), dp(8f), dp(12f), dp(8f))
+            background = rounded(Color.argb(200, 0, 0, 0), 10f)
+        }
+        val root = FrameLayout(this)
+        root.addView(v, FrameLayout.LayoutParams(-1, -1))
+        root.addView(hint, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
+            topMargin = dp(60f)
+        })
+        v.setOnTouchListener { view, e ->
+            when (e.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    view.getLocationOnScreen(origin)
+                    sx = e.x; sy = e.y; ex = sx; ey = sy; dragging = true
+                    hint.visibility = View.GONE
+                }
+                MotionEvent.ACTION_MOVE -> { ex = e.x; ey = e.y; view.invalidate() }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    dragging = false
+                    safeRemove(root); selectView = null
+                    bubble?.visibility = View.VISIBLE
+                    val r = Rect(
+                        minOf(sx, ex).toInt() + origin[0], minOf(sy, ey).toInt() + origin[1],
+                        maxOf(sx, ex).toInt() + origin[0], maxOf(sy, ey).toInt() + origin[1]
+                    )
+                    if (r.width() > dp(40f) && r.height() > dp(20f)) {
+                        region = r
+                        main.postDelayed({ then() }, 150)
+                    } else toast("ยกเลิก")
+                }
+            }
+            true
+        }
+        wm.addView(root, fullParams())
+        selectView = root
+    }
 
-        // วางกล่องหลังรู้ตำแหน่งจริงของ overlay บนจอ (เผื่อแถบสถานะ/รอยบาก)
+    // =====================================================================
+    // แสดงผล: กล่องคำแปล (โหมดครั้งเดียว)
+    // =====================================================================
+
+    private fun showBoxes(items: List<Item>) {
+        removeBoxes()
+        bubble?.visibility = View.INVISIBLE
+        val root = FrameLayout(this).apply {
+            setBackgroundColor(Color.argb(50, 0, 0, 0))
+            setOnClickListener { removeBoxes() }
+        }
+        wm.addView(root, fullParams())
+        boxesView = root
         root.post {
             val loc = IntArray(2)
             root.getLocationOnScreen(loc)
-            val minW = dp(90f)
+            val views = mutableListOf<TextView>()
             for (item in items) {
-                val box = item.box
                 val tv = TextView(this).apply {
                     text = item.th
                     setTextColor(Color.WHITE)
                     textSize = 14f
                     setPadding(dp(6f), dp(3f), dp(6f), dp(3f))
-                    background = GradientDrawable().apply {
-                        cornerRadius = dp(6f).toFloat()
-                        setColor(Color.argb(235, 20, 24, 40))
-                        setStroke(dp(1f), Color.argb(255, 255, 200, 80))
-                    }
-                    setOnClickListener { showDetail(item, root) }
+                    background = rounded(Color.argb(235, 20, 24, 40), 6f, GOLD)
+                    setOnClickListener { showCard(item) }
                 }
-                val w = maxOf(box.width() + dp(12f), minW)
+                val w = maxOf(item.box.width() + dp(12f), dp(90f))
                 val p = FrameLayout.LayoutParams(w, FrameLayout.LayoutParams.WRAP_CONTENT)
-                p.leftMargin = (box.left - loc[0] - dp(6f)).coerceAtLeast(0)
-                p.topMargin = (box.top - loc[1] - dp(3f)).coerceAtLeast(0)
+                p.leftMargin = (item.box.left - loc[0] - dp(6f)).coerceAtLeast(0)
+                p.topMargin = (item.box.top - loc[1] - dp(3f)).coerceAtLeast(0)
                 root.addView(tv, p)
+                views += tv
+            }
+            root.addView(label("แตะกล่อง = การ์ดเรียน · แตะที่ว่าง = ปิด", 12f, Color.WHITE).apply {
+                setPadding(dp(8f), dp(4f), dp(8f), dp(4f))
+                background = rounded(Color.argb(170, 0, 0, 0), 8f)
+            }, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
+                bottomMargin = dp(24f)
+            })
+            // เกลาคำแปลด้วย AI ทีละกล่อง (ถ้ามี Nano/API)
+            if (tr.llm() != null) {
+                scope.launch {
+                    for ((i, item) in items.withIndex()) {
+                        if (boxesView !== root) break
+                        val q = tr.quality(item.text, item.lang) ?: continue
+                        item.th = q
+                        views[i].text = "✨ $q"
+                    }
+                }
             }
         }
     }
 
-    // ---------- การ์ดเรียน (แตะกล่องคำแปล) ----------
+    private fun removeBoxes() {
+        safeRemove(boxesView)
+        boxesView = null
+        if (selectView == null && cardView == null) bubble?.visibility = View.VISIBLE
+    }
 
-    private var detailView: View? = null
+    // =====================================================================
+    // แถบซับไตเติล (Realtime) ไม่รับการแตะ เล่นต่อได้
+    // =====================================================================
 
-    private fun chip(label: String, onClick: () -> Unit) = TextView(this).apply {
-        text = label
-        textSize = 14f
-        setTextColor(Color.WHITE)
-        setPadding(dp(10f), dp(6f), dp(10f), dp(6f))
-        background = GradientDrawable().apply {
-            cornerRadius = dp(14f).toFloat()
-            setColor(Color.argb(255, 60, 70, 110))
+    private fun showSubtitle(area: Rect, initial: String) {
+        removeSubtitle()
+        val (sw, sh) = screenSize()
+        val w = maxOf(area.width(), dp(220f)).coerceAtMost(sw)
+        val tv = TextView(this).apply {
+            text = initial
+            textSize = 16f
+            setTextColor(Color.WHITE)
+            setPadding(dp(10f), dp(6f), dp(10f), dp(6f))
+            background = rounded(Color.argb(225, 15, 18, 30), 10f, GOLD)
         }
-        setOnClickListener { onClick() }
+        val lp = overlayParams(w, WindowManager.LayoutParams.WRAP_CONTENT, touchable = false)
+        lp.x = area.left.coerceIn(0, maxOf(0, sw - w))
+        // วางใต้พื้นที่ ถ้าไม่พอวางด้านบน (ห้ามทับพื้นที่ที่เฝ้า ไม่งั้น OCR จะอ่านคำแปลตัวเอง)
+        lp.y = if (area.bottom + dp(90f) < sh) area.bottom + dp(6f)
+        else (area.top - dp(90f)).coerceAtLeast(0)
+        wm.addView(tv, lp)
+        subtitleView = tv
     }
 
-    private fun label(t: String, size: Float, color: Int) = TextView(this).apply {
-        text = t
-        textSize = size
-        setTextColor(color)
-        setPadding(0, dp(4f), 0, dp(4f))
-        setTextIsSelectable(false)
+    private fun removeSubtitle() {
+        safeRemove(subtitleView)
+        subtitleView = null
     }
+
+    // =====================================================================
+    // การ์ดเรียน
+    // =====================================================================
 
     private fun speak(text: String, lang: String) {
         val t = tts
@@ -463,24 +732,26 @@ class TranslateService : Service() {
         toast(if (VocabStore.add(applicationContext, e)) "บันทึกลงสมุดคำศัพท์แล้ว ⭐" else "มีในสมุดแล้ว")
     }
 
-    private fun showDetail(item: Item, root: FrameLayout) {
-        detailView?.let { root.removeView(it) }
-        val gold = Color.argb(255, 255, 200, 80)
-        val soft = Color.argb(255, 190, 200, 225)
+    private fun closeCard() {
+        safeRemove(cardView)
+        cardView = null
+        if (boxesView == null && selectView == null) bubble?.visibility = View.VISIBLE
+    }
 
+    private fun showCard(item: Item) {
+        closeCard()
+        bubble?.visibility = View.INVISIBLE
+        val root = FrameLayout(this).apply {
+            setBackgroundColor(Color.argb(90, 0, 0, 0))
+            setOnClickListener { closeCard() }
+        }
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(14f), dp(10f), dp(14f), dp(14f))
         }
         val scroll = ScrollView(this).apply {
-            background = GradientDrawable().apply {
-                cornerRadii = floatArrayOf(
-                    dp(14f).toFloat(), dp(14f).toFloat(), dp(14f).toFloat(), dp(14f).toFloat(), 0f, 0f, 0f, 0f
-                )
-                setColor(Color.argb(245, 18, 20, 34))
-                setStroke(dp(1f), gold)
-            }
-            isClickable = true // กันไม่ให้แตะทะลุไปปิด overlay
+            background = rounded(Color.argb(248, 18, 20, 34), 14f, GOLD)
+            isClickable = true
             addView(content)
         }
 
@@ -488,28 +759,49 @@ class TranslateService : Service() {
         val buttons = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             addView(chip("🔊 ฟัง") { speak(item.text, item.lang) })
-            addView(Space(this@TranslateService).apply { minimumWidth = dp(8f) })
+            addView(gap(8f))
             addView(chip("⭐ บันทึก") {
                 saveEntry(VocabStore.Entry(item.text, readingText, item.th, item.lang, "sentence"))
             })
-            addView(Space(this@TranslateService).apply { minimumWidth = dp(8f) })
-            addView(chip("✕") { root.removeView(scroll); detailView = null })
+            addView(gap(8f))
+            addView(chip("✕") { closeCard() })
         }
         content.addView(buttons)
         content.addView(label(item.text, 19f, Color.WHITE))
-        val readingView = label(if (item.lang == "ja") "กำลังวิเคราะห์คำอ่าน…" else "", 15f, gold)
+        val readingView = label("กำลังวิเคราะห์คำอ่าน…", 15f, GOLD)
         if (item.lang == "ja") content.addView(readingView)
-        content.addView(label("🇹🇭 ${item.th}", 16f, Color.WHITE))
-        val enView = label("", 14f, soft)
+        val thView = label("🇹🇭 ${item.th}", 16f, Color.WHITE)
+        content.addView(thView)
+        val aiView = label("", 16f, Color.rgb(170, 240, 190))
+        content.addView(aiView)
+        val enView = label("", 14f, SOFT)
         if (item.lang == "ja") content.addView(enView)
+
+        val explainView = label("", 15f, Color.WHITE)
+        content.addView(chip("📝 อธิบายไวยากรณ์ (${tr.engineLabel()})") {
+            explainView.text = "กำลังอธิบาย…"
+            scope.launch { explainView.text = tr.explain(item.text, item.lang) }
+        }.apply { (layoutParams as? LinearLayout.LayoutParams)?.topMargin = dp(6f) })
+        content.addView(explainView)
+
         val wordsBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         content.addView(wordsBox)
 
-        val h = (root.height * 0.5f).toInt().coerceAtLeast(dp(220f))
-        val p = FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, h, Gravity.BOTTOM)
+        val (_, sh) = screenSize()
+        val p = FrameLayout.LayoutParams(-1, (sh * 0.55f).toInt(), Gravity.BOTTOM)
         root.addView(scroll, p)
-        detailView = scroll
+        wm.addView(root, fullParams())
+        cardView = root
 
+        // คำแปล AI
+        scope.launch {
+            if (tr.llm() != null) {
+                aiView.text = "✨ กำลังแปลด้วย ${tr.engineLabel()}…"
+                val q = tr.quality(item.text, item.lang)
+                aiView.text = if (q != null) "✨ $q" else ""
+                if (q != null) item.th = q
+            }
+        }
         if (item.lang != "ja") return
         scope.launch {
             try {
@@ -518,22 +810,22 @@ class TranslateService : Service() {
                 }
                 readingText = furi
                 readingView.text = furi
-                enView.text = "🇬🇧 " + translate(jaEn, item.text)
-                if (words.isNotEmpty()) {
-                    wordsBox.addView(label("คำศัพท์ในประโยค", 14f, soft))
-                }
+                enView.text = "🇬🇧 " + tr.japaneseToEnglish(item.text)
+                if (words.isNotEmpty()) wordsBox.addView(label("คำศัพท์ในประโยค", 14f, SOFT))
                 for (w in words) {
-                    val meaning = translate(jaTh, w.base)
+                    val meaning = tr.fast(w.base, "ja")
                     val row = LinearLayout(this@TranslateService).apply {
                         orientation = LinearLayout.HORIZONTAL
                         gravity = Gravity.CENTER_VERTICAL
                         setPadding(0, dp(3f), 0, dp(3f))
                     }
                     val readPart = if (w.reading != w.base) "【${w.reading}】" else ""
-                    row.addView(label("${w.base} $readPart · ${w.pos}\n= $meaning", 15f, Color.WHITE),
-                        LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                    row.addView(
+                        label("${w.base} $readPart · ${w.pos}\n= $meaning", 15f, Color.WHITE),
+                        LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                    )
                     row.addView(chip("🔊") { speak(w.base, "ja") })
-                    row.addView(Space(this@TranslateService).apply { minimumWidth = dp(6f) })
+                    row.addView(gap(6f))
                     row.addView(chip("⭐") {
                         saveEntry(VocabStore.Entry(w.base, w.reading, meaning, "ja", "word"))
                     })
@@ -545,29 +837,23 @@ class TranslateService : Service() {
         }
     }
 
-    private fun removeResults() {
-        resultView?.let { try { wm.removeView(it) } catch (_: Exception) {} }
-        resultView = null
-        bubble?.visibility = View.VISIBLE
-    }
-
-    // ---------- อื่นๆ ----------
+    // =====================================================================
+    // อื่นๆ
+    // =====================================================================
 
     private fun buildNotification(): Notification {
         val nm = getSystemService(NotificationManager::class.java)
-        if (Build.VERSION.SDK_INT >= 26) {
-            nm.createNotificationChannel(
-                NotificationChannel(CHANNEL_ID, "แปลหน้าจอ", NotificationManager.IMPORTANCE_LOW)
-            )
-        }
+        nm.createNotificationChannel(
+            NotificationChannel(CHANNEL_ID, "แปลหน้าจอ", NotificationManager.IMPORTANCE_LOW)
+        )
         val stop = PendingIntent.getService(
             this, 0, Intent(this, TranslateService::class.java).setAction(ACTION_STOP),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_menu_search)
-            .setContentTitle("แปลหน้าจอ JP→TH กำลังทำงาน")
-            .setContentText("กดปุ่ม 訳 เพื่อแปล")
+            .setContentTitle("แปลหน้าจอกำลังทำงาน")
+            .setContentText("แตะ 訳 = แปล · กดค้าง = เมนู")
             .setOngoing(true)
             .addAction(0, "หยุด", stop)
             .build()
@@ -579,9 +865,8 @@ class TranslateService : Service() {
 
     override fun onDestroy() {
         scope.cancel()
-        removeResults()
-        bubble?.let { try { wm.removeView(it) } catch (_: Exception) {} }
-        bubble = null
+        realtimeJob = null
+        for (v in listOf(boxesView, cardView, menuView, selectView, subtitleView, bubble)) safeRemove(v)
         virtualDisplay?.release()
         projection?.stop()
         projection = null
@@ -594,7 +879,7 @@ class TranslateService : Service() {
             captureThread.quitSafely()
         }
         try { recognizer.close() } catch (_: Exception) {}
-        for (t in listOf(jaTh, enTh, jaEn)) try { t.close() } catch (_: Exception) {}
+        if (::tr.isInitialized) tr.close()
         tts?.shutdown()
         super.onDestroy()
     }
