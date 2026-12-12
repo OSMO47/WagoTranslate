@@ -36,3 +36,14 @@ gradlew.bat assembleDebug
   ถ้าอยากได้คำแปลดีขึ้น เปลี่ยนส่วน `translator.translate()` ไปเรียก Claude API หรือ Google Cloud Translation แทน (ต้องใช้เน็ตและ API key)
 - ตัวอักษรเล็กมาก หรือฟอนต์ pixel art อาจ OCR ไม่ติด
 - ยังไม่มีโหมดแสดงฟุริงานะ/คำอ่าน: เพิ่มได้ด้วย library ตัดคำอย่าง Kuromoji
+
+## ซิงก์สมุดคำศัพท์กับ Google Sheet (v0.5)
+
+- ตั้งค่า → บัญชี Google → ล็อกอินด้วย Google
+- แอปสร้างไฟล์ **"WagoTranslate คำศัพท์"** (Google Sheet) ใน Drive ใช้สิทธิ์ `drive.file` เท่านั้น
+  (แอปเห็นแค่ไฟล์ที่แอปสร้าง ไม่เห็นไฟล์อื่นใน Drive)
+- แก้คำอ่าน/ความหมาย หรือเพิ่มแถวใหม่ใน Sheet ได้ แอปจะดึงกลับตอนเปิดแอป / กดซิงก์
+- ลบแถวใน Sheet = ลบในแอป, ลบในแอป = ลบใน Sheet
+- OAuth: Google Cloud project "JLPT" · Android client `com.cake.screentranslate`
+  · SHA-1 ของ `app/wago-debug.keystore` (คีย์ debug ไว้ทดสอบเท่านั้น ห้ามใช้ปล่อยบน Play)
+- ตอนนี้ OAuth อยู่ในโหมด Testing: ล็อกอินได้เฉพาะบัญชีที่เพิ่มเป็น test user

@@ -12,8 +12,18 @@ android {
         applicationId = "com.cake.screentranslate"
         minSdk = 26
         targetSdk = 35
-        versionCode = 4
-        versionName = "0.4"
+        versionCode = 5
+        versionName = "0.5"
+    }
+
+    // คีย์เซ็นแอปคงที่ (SHA-1 ลงทะเบียนไว้กับ Google OAuth แล้ว) ใช้ได้ทั้ง CI และเครื่องตัวเอง
+    signingConfigs {
+        getByName("debug") {
+            storeFile = file("wago-debug.keystore")
+            storePassword = "android"
+            keyAlias = "wago"
+            keyPassword = "android"
+        }
     }
 
     buildTypes {
@@ -60,4 +70,6 @@ dependencies {
     // Gemini Nano ในเครื่อง (ML Kit GenAI Prompt API)
     implementation("com.google.mlkit:genai-prompt:1.0.0")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
+    // ล็อกอิน Google (ขอสิทธิ์ Drive แบบ drive.file)
+    implementation("com.google.android.gms:play-services-auth:21.3.0")
 }

@@ -28,7 +28,9 @@ import androidx.compose.material3.SwipeToDismissBox
 import androidx.compose.material3.SwipeToDismissBoxValue
 import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
@@ -52,6 +54,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.cake.screentranslate.GeminiApiEngine
+import com.cake.screentranslate.GoogleSync
 import com.cake.screentranslate.Settings
 import com.cake.screentranslate.Stats
 import com.cake.screentranslate.Translators
@@ -421,8 +424,53 @@ fun OnboardingScreen(
 // A2 · ตั้งค่า
 // =====================================================================
 
+class AccountActions(
+    val signIn: () -> Unit,
+    val signOut: () -> Unit,
+    val syncNow: () -> Unit,
+    val openSheet: () -> Unit
+)
+
 @Composable
-fun SettingsScreen(onBack: () -> Unit, openUrl: (String) -> Unit) {
+fun AccountCard(a: AccountActions) {
+    val email by GoogleSync.email.collectAsState()
+    val status by GoogleSync.status.collectAsState()
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        SectionLabel("บัญชี Google · ซิงก์สมุดคำศัพท์")
+        Card(gap = 12.dp) {
+            if (email == null) {
+                T("ล็อกอินเพื่อเก็บคำศัพท์ไว้ใน Google Sheet ใน Drive ของคุณ เปิดแก้บนคอมได้ และใช้ข้ามเครื่องได้", 14, WT.Text2, lineHeight = 1.5f)
+                GoldButton("ล็อกอินด้วย Google", Modifier.fillMaxWidth(), height = 48.dp, onClick = a.signIn)
+                if (status.isNotEmpty()) T(status, 12, WT.RedText)
+            } else {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Box(
+                        Modifier
+                            .size(40.dp)
+                            .clip(CircleShape)
+                            .background(WT.GoldSoft),
+                        contentAlignment = Alignment.Center
+                    ) { T(email!!.take(1).uppercase(), 17, WT.Gold, FontWeight.Bold) }
+                    Column(Modifier.weight(1f)) {
+                        T(email!!, 15, weight = FontWeight.SemiBold, maxLines = 1)
+                        T(status.ifEmpty { "พร้อมซิงก์" }, 12, if (status.startsWith("ซิงก์ไม่สำเร็จ") || status.startsWith("ต้องล็อกอิน")) WT.RedText else WT.Muted)
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlineButton("ซิงก์ตอนนี้", Modifier.weight(1f), height = 44.dp, onClick = a.syncNow)
+                    OutlineButton("เปิด Sheet", Modifier.weight(1f), height = 44.dp, icon = WIcons.External, color = WT.Gold, border = WT.Gold, onClick = a.openSheet)
+                }
+                Row(
+                    Modifier.clickableNoRipple(a.signOut).padding(vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) { T("ออกจากระบบ", 13, WT.RedText, FontWeight.SemiBold) }
+            }
+        }
+    }
+}
+
+@Composable
+fun SettingsScreen(onBack: () -> Unit, openUrl: (String) -> Unit, account: AccountActions) {
     val ctx = LocalContext.current
     var engine by remember { mutableStateOf(Settings.engine(ctx)) }
     var key by remember { mutableStateOf(Settings.apiKey(ctx)) }
@@ -443,6 +491,8 @@ fun SettingsScreen(onBack: () -> Unit, openUrl: (String) -> Unit) {
             Settings.put(ctx, Settings.KEY_MODEL, model.trim())
             onBack()
         })
+
+        AccountCard(account)
 
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             SectionLabel("ตัวแปล AI")
@@ -765,6 +815,14 @@ fun VocabScreen(onBack: () -> Unit, onReview: () -> Unit, onExport: () -> Unit, 
     val ctx = LocalContext.current
     val list = remember { mutableStateListOf<VocabStore.Entry>().apply { addAll(VocabStore.all(ctx)) } }
     val due = list.count { it.box < 3 }
+    val syncStatus by GoogleSync.status.collectAsState()
+    val syncEmail by GoogleSync.email.collectAsState()
+    LaunchedEffect(syncStatus) {
+        if (syncStatus.startsWith("ซิงก์แล้ว")) {
+            list.clear()
+            list.addAll(VocabStore.all(ctx))
+        }
+    }
 
     Column(
         Modifier
@@ -822,7 +880,10 @@ fun VocabScreen(onBack: () -> Unit, onReview: () -> Unit, onExport: () -> Unit, 
                 }
             }
         }
-        T("แตะเพื่อฟังเสียง · ปัดซ้ายเพื่อลบ", 12, WT.Muted, modifier = Modifier.fillMaxWidth())
+        T(
+            (if (syncEmail != null) "☁ $syncStatus · " else "") + "แตะเพื่อฟังเสียง · ปัดซ้ายเพื่อลบ",
+            12, WT.Muted, modifier = Modifier.fillMaxWidth()
+        )
     }
 }
 

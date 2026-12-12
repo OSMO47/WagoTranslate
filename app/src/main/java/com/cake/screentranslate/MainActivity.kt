@@ -29,6 +29,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
+import androidx.activity.result.IntentSenderRequest
+import com.cake.screentranslate.ui.AccountActions
+import com.google.android.gms.auth.api.identity.Identity
+import kotlinx.coroutines.tasks.await
 import com.cake.screentranslate.ui.EngineTestScreen
 import com.cake.screentranslate.ui.HomeScreen
 import com.cake.screentranslate.ui.OnboardingScreen
@@ -71,6 +75,51 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+    private val authLauncher =
+        registerForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { res ->
+            if (res.resultCode == Activity.RESULT_OK) {
+                lifecycleScope.launch {
+                    try {
+                        val r = Identity.getAuthorizationClient(this@MainActivity)
+                            .getAuthorizationResultFromIntent(res.data)
+                        GoogleSync.onAuthorized(applicationContext, r)
+                        refresh++
+                    } catch (e: Exception) {
+                        GoogleSync.status.value = "ล็อกอินไม่สำเร็จ: ${e.message}"
+                    }
+                }
+            } else GoogleSync.status.value = "ยกเลิกการล็อกอิน"
+        }
+
+    private val account by lazy {
+        AccountActions(
+            signIn = ::signIn,
+            signOut = { GoogleSync.signOut(this) },
+            syncNow = { lifecycleScope.launch { GoogleSync.sync(applicationContext); refresh++ } },
+            openSheet = {
+                GoogleSync.sheetUrl(this)?.let { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(it))) }
+                    ?: Toast.makeText(this, "ยังไม่มี Sheet: กดซิงก์ก่อน", Toast.LENGTH_SHORT).show()
+            }
+        )
+    }
+
+    private fun signIn() {
+        lifecycleScope.launch {
+            try {
+                val r = Identity.getAuthorizationClient(this@MainActivity).authorize(GoogleSync.request()).await()
+                val pi = r.pendingIntent
+                if (r.hasResolution() && pi != null) {
+                    authLauncher.launch(IntentSenderRequest.Builder(pi.intentSender).build())
+                } else {
+                    GoogleSync.onAuthorized(applicationContext, r)
+                    refresh++
+                }
+            } catch (e: Exception) {
+                GoogleSync.status.value = "ล็อกอินไม่สำเร็จ: ${e.message}"
+            }
+        }
+    }
+
     private val notifStartLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { askProjection() }
 
@@ -84,6 +133,7 @@ class MainActivity : ComponentActivity() {
         )
         super.onCreate(savedInstanceState)
         tts = TextToSpeech(this) {}
+        GoogleSync.init(this)
         if (!Stats.onboarded(this)) screen = Screen.Onboarding
         handleIntent(intent)
 
@@ -101,9 +151,11 @@ class MainActivity : ComponentActivity() {
                     when (screen) {
                         Screen.Home -> HomeScreen(refresh, running, overlayOk, ::toggle) { screen = it }
                         Screen.Onboarding -> OnboardingScreen(obStep, obStatus, ::onboardAction) { finishOnboarding() }
-                        Screen.Settings -> SettingsScreen({ screen = Screen.Home }) { url ->
-                            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-                        }
+                        Screen.Settings -> SettingsScreen(
+                            onBack = { screen = Screen.Home },
+                            openUrl = { url -> startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) },
+                            account = account
+                        )
                         Screen.Test -> EngineTestScreen { screen = Screen.Home }
                         Screen.Vocab -> VocabScreen(
                             onBack = { screen = Screen.Home; refresh++ },
@@ -135,6 +187,7 @@ class MainActivity : ComponentActivity() {
         overlayOk = SysSettings.canDrawOverlays(this)
         running = TranslateService.running
         refresh++
+        GoogleSync.syncInBackground(this)
         if (screen == Screen.Onboarding && obStep == 0 && overlayOk) obStep = 1
     }
 

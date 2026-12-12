@@ -35,7 +35,11 @@ object VocabStore {
         return list
     }
 
-    private fun save(ctx: Context, list: List<Entry>) {
+    /** ใช้ตอนซิงก์: แทนทั้งชุดโดยไม่สั่งซิงก์ซ้ำ */
+    @Synchronized
+    fun replaceAll(ctx: Context, list: List<Entry>) = save(ctx, list, notify = false)
+
+    private fun save(ctx: Context, list: List<Entry>, notify: Boolean = true) {
         val arr = JSONArray()
         for (e in list) {
             arr.put(JSONObject().apply {
@@ -44,6 +48,7 @@ object VocabStore {
             })
         }
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(KEY, arr.toString()).apply()
+        if (notify) GoogleSync.schedule(ctx)
     }
 
     /** คืนค่า false ถ้ามีอยู่แล้ว */
