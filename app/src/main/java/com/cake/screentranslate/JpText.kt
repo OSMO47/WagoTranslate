@@ -42,6 +42,13 @@ object JpText {
             else t.surface
         }
 
+    /** แยกเป็นช่วง (คำ, คำอ่าน) — คำอ่านมีเฉพาะคำที่มีคันจิ ใช้วาดฟุริงานะ */
+    fun segments(text: String): List<Pair<String, String?>> =
+        tokens(text).map { t ->
+            if (hasKanji(t.surface) && t.reading != null && t.reading != "*") t.surface to readingOf(t)
+            else t.surface to null
+        }
+
     /** อ่านทั้งประโยคเป็นฮิรางานะ */
     fun reading(text: String): String = tokens(text).joinToString("") { readingOf(it) }
 

@@ -4,28 +4,56 @@ import android.Manifest
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Color
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings as SysSettings
-import android.text.InputType
-import android.widget.Button
-import android.widget.CheckBox
-import android.widget.EditText
-import android.widget.LinearLayout
-import android.widget.RadioButton
-import android.widget.RadioGroup
-import android.widget.ScrollView
-import android.widget.TextView
+import android.speech.tts.TextToSpeech
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.lifecycleScope
+import com.cake.screentranslate.ui.EngineTestScreen
+import com.cake.screentranslate.ui.HomeScreen
+import com.cake.screentranslate.ui.OnboardingScreen
+import com.cake.screentranslate.ui.ReviewScreen
+import com.cake.screentranslate.ui.Screen
+import com.cake.screentranslate.ui.SettingsScreen
+import com.cake.screentranslate.ui.VocabScreen
+import com.cake.screentranslate.ui.WT
+import com.cake.screentranslate.ui.WagoTheme
+import kotlinx.coroutines.launch
+import java.util.Locale
 
 class MainActivity : ComponentActivity() {
 
-    private lateinit var status: TextView
+    companion object {
+        const val EXTRA_SCREEN = "screen"
+    }
+
+    private var screen by mutableStateOf(Screen.Home)
+    private var refresh by mutableIntStateOf(0)
+    private var running by mutableStateOf(false)
+    private var overlayOk by mutableStateOf(false)
+    private var obStep by mutableIntStateOf(0)
+    private var obStatus by mutableStateOf("")
+    private var tts: TextToSpeech? = null
 
     private val projectionLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -35,150 +63,157 @@ class MainActivity : ComponentActivity() {
                     putExtra(TranslateService.EXTRA_DATA, result.data)
                 }
                 ContextCompat.startForegroundService(this, svc)
-                Toast.makeText(this, "เริ่มแล้ว: แตะ 訳 = แปล · กดค้าง = เมนู", Toast.LENGTH_LONG).show()
+                running = true
+                Toast.makeText(this, "เริ่มแล้ว · แตะ 訳 = แปล · กดค้าง = เมนู", Toast.LENGTH_LONG).show()
                 moveTaskToBack(true)
             } else {
                 Toast.makeText(this, "ไม่ได้อนุญาตให้จับภาพหน้าจอ", Toast.LENGTH_SHORT).show()
             }
         }
 
-    private val notifPermLauncher =
+    private val notifStartLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { askProjection() }
 
-    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
-
-    private fun header(t: String) = TextView(this).apply {
-        text = t
-        textSize = 17f
-        setPadding(0, dp(20), 0, dp(6))
-    }
+    private val notifOnboardLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { obStep = 2 }
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(36), dp(20), dp(24))
-        }
-        root.addView(TextView(this).apply { text = "แปลหน้าจอ + เรียนภาษา"; textSize = 24f })
-        root.addView(TextView(this).apply { text = "ญี่ปุ่น/อังกฤษ → ไทย · v0.3"; textSize = 14f })
-        status = TextView(this).apply {
-            textSize = 14f
-            setPadding(0, dp(12), 0, dp(8))
-        }
-        root.addView(status)
-
-        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        row.addView(Button(this).apply { text = "▶ เริ่ม"; setOnClickListener { start() } })
-        row.addView(Button(this).apply {
-            text = "■ หยุด"
-            setOnClickListener { stopService(Intent(this@MainActivity, TranslateService::class.java)) }
-        })
-        row.addView(Button(this).apply {
-            text = "📚 สมุด"
-            setOnClickListener { startActivity(Intent(this@MainActivity, VocabActivity::class.java)) }
-        })
-        root.addView(row)
-
-        // ---- ตัวแปล ----
-        root.addView(header("ตัวแปลคุณภาพสูง (AI)"))
-        val engines = listOf(
-            "auto" to "อัตโนมัติ (Nano → Gemini API → ML Kit)",
-            "nano" to "Gemini Nano ในเครื่อง (ฟรี ออฟไลน์)",
-            "gemini" to "Gemini API (ใช้ key ของตัวเอง)",
-            "mlkit" to "ML Kit อย่างเดียว (เร็ว ออฟไลน์)"
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT)
         )
-        val group = RadioGroup(this)
-        val current = Settings.engine(this)
-        engines.forEachIndexed { i, (key, label) ->
-            group.addView(RadioButton(this).apply {
-                id = 1000 + i
-                text = label
-                isChecked = key == current
-            })
-        }
-        group.setOnCheckedChangeListener { _, id ->
-            Settings.put(this, Settings.KEY_ENGINE, engines[id - 1000].first)
-            Toast.makeText(this, "มีผลเมื่อกดเริ่มใหม่", Toast.LENGTH_SHORT).show()
-        }
-        root.addView(group)
-        root.addView(Button(this).apply {
-            text = "🧪 ทดสอบ Gemini Nano / ตัวแปล"
-            setOnClickListener { startActivity(Intent(this@MainActivity, EngineTestActivity::class.java)) }
-        })
+        super.onCreate(savedInstanceState)
+        tts = TextToSpeech(this) {}
+        if (!Stats.onboarded(this)) screen = Screen.Onboarding
+        handleIntent(intent)
 
-        root.addView(header("Gemini API key (ไม่บังคับ)"))
-        root.addView(TextView(this).apply {
-            textSize = 13f
-            text = "ขอ key ฟรีได้ที่ aistudio.google.com → Get API key (free tier มีโควตาต่อวัน)"
-        })
-        val keyBox = EditText(this).apply {
-            hint = "วาง API key ที่นี่"
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-            setText(Settings.apiKey(this@MainActivity))
-        }
-        root.addView(keyBox)
-        val modelBox = EditText(this).apply {
-            hint = "โมเดล (ค่าเริ่มต้น ${Settings.DEFAULT_MODEL})"
-            setText(Settings.model(this@MainActivity))
-        }
-        root.addView(modelBox)
-        root.addView(Button(this).apply {
-            text = "บันทึก key"
-            setOnClickListener {
-                Settings.put(this@MainActivity, Settings.KEY_API, keyBox.text.toString().trim())
-                Settings.put(this@MainActivity, Settings.KEY_MODEL, modelBox.text.toString().trim())
-                Toast.makeText(this@MainActivity, "บันทึกแล้ว", Toast.LENGTH_SHORT).show()
+        setContent {
+            WagoTheme {
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .background(WT.Bg)
+                        .safeDrawingPadding()
+                ) {
+                    BackHandler(enabled = screen != Screen.Home && screen != Screen.Onboarding) {
+                        screen = if (screen == Screen.Review) Screen.Vocab else Screen.Home
+                    }
+                    when (screen) {
+                        Screen.Home -> HomeScreen(refresh, running, overlayOk, ::toggle) { screen = it }
+                        Screen.Onboarding -> OnboardingScreen(obStep, obStatus, ::onboardAction) { finishOnboarding() }
+                        Screen.Settings -> SettingsScreen({ screen = Screen.Home }) { url ->
+                            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                        }
+                        Screen.Test -> EngineTestScreen { screen = Screen.Home }
+                        Screen.Vocab -> VocabScreen(
+                            onBack = { screen = Screen.Home; refresh++ },
+                            onReview = { screen = Screen.Review },
+                            onExport = ::export,
+                            speak = ::speak
+                        )
+                        Screen.Review -> ReviewScreen({ screen = Screen.Vocab }, ::speak)
+                    }
+                }
             }
-        })
+        }
+    }
 
-        // ---- อื่นๆ ----
-        root.addView(header("ตั้งค่าอื่น"))
-        root.addView(CheckBox(this).apply {
-            text = "แปลภาษาอังกฤษด้วย (EN→TH)"
-            isChecked = Settings.english(this@MainActivity)
-            setOnCheckedChangeListener { _, on -> Settings.putBool(this@MainActivity, Settings.KEY_ENGLISH, on) }
-        })
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleIntent(intent)
+    }
 
-        root.addView(header("วิธีใช้"))
-        root.addView(TextView(this).apply {
-            textSize = 14f
-            text = "• แตะ 訳 → แปลทั้งจอ\n" +
-                "• กด 訳 ค้าง → เมนู: ลากเลือกพื้นที่ / ⚡ Realtime / การ์ดเรียน / ปิด\n" +
-                "• ⚡ Realtime: ลากกรอบกล่องบทพูด แอปจะแปลอัตโนมัติเมื่อข้อความเปลี่ยน " +
-                "คำแปลขึ้นเป็นแถบใต้กรอบแบบไม่บังการแตะ เล่นต่อได้เลย (แตะ ⚡ = การ์ดเรียน)\n" +
-                "• แตะกล่องคำแปล → การ์ดเรียน: คำอ่าน, คำศัพท์, คำแปล AI, อธิบายไวยากรณ์, ฟังเสียง, ⭐ บันทึก\n" +
-                "• ✨ = คำแปลที่เกลาด้วย AI แล้ว"
-        })
-        setContentView(ScrollView(this).apply { addView(root) })
+    private fun handleIntent(i: Intent?) {
+        when (i?.getStringExtra(EXTRA_SCREEN)) {
+            "vocab" -> screen = Screen.Vocab
+            "review" -> screen = Screen.Review
+        }
     }
 
     override fun onResume() {
         super.onResume()
-        status.text = if (SysSettings.canDrawOverlays(this))
-            "✓ สิทธิ์แสดงทับแอปอื่น: อนุญาตแล้ว"
-        else
-            "✗ ยังไม่ได้อนุญาต 'แสดงทับแอปอื่น' (กดเริ่มเพื่อไปตั้งค่า)"
+        overlayOk = SysSettings.canDrawOverlays(this)
+        running = TranslateService.running
+        refresh++
+        if (screen == Screen.Onboarding && obStep == 0 && overlayOk) obStep = 1
     }
 
-    private fun start() {
+    override fun onDestroy() {
+        tts?.shutdown()
+        super.onDestroy()
+    }
+
+    // ---------- Onboarding ----------
+
+    private fun onboardAction(step: Int) {
+        when (step) {
+            0 -> if (SysSettings.canDrawOverlays(this)) obStep = 1 else openOverlaySettings()
+            1 -> if (Build.VERSION.SDK_INT >= 33 &&
+                checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+            ) notifOnboardLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) else obStep = 2
+            2 -> obStep = 3
+            else -> {
+                obStatus = "กำลังโหลดโมเดล…"
+                lifecycleScope.launch {
+                    val tr = Translators(applicationContext)
+                    tr.prepare { obStatus = it }
+                    tr.close()
+                    finishOnboarding()
+                }
+            }
+        }
+    }
+
+    private fun finishOnboarding() {
+        Stats.setOnboarded(this)
+        screen = Screen.Home
+        refresh++
+    }
+
+    // ---------- เริ่ม / หยุด ----------
+
+    private fun toggle() {
+        if (running) {
+            stopService(Intent(this, TranslateService::class.java))
+            running = false
+            return
+        }
         if (!SysSettings.canDrawOverlays(this)) {
-            startActivity(
-                Intent(SysSettings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
-            )
-            Toast.makeText(this, "เปิดสวิตช์ให้แอปนี้ แล้วกลับมากดเริ่มอีกครั้ง", Toast.LENGTH_LONG).show()
+            openOverlaySettings()
+            Toast.makeText(this, "เปิดสวิตช์ให้ WagoTranslate แล้วกลับมากดเริ่มอีกครั้ง", Toast.LENGTH_LONG).show()
             return
         }
         if (Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
-            notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            notifStartLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
             return
         }
         askProjection()
     }
 
+    private fun openOverlaySettings() {
+        startActivity(Intent(SysSettings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+    }
+
     private fun askProjection() {
         val mpm = getSystemService(MediaProjectionManager::class.java)
         projectionLauncher.launch(mpm.createScreenCaptureIntent())
+    }
+
+    // ---------- อื่นๆ ----------
+
+    private fun speak(text: String, lang: String) {
+        tts?.language = if (lang == "ja") Locale.JAPANESE else Locale.US
+        tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "v")
+    }
+
+    private fun export() {
+        startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_SUBJECT, "WagoTranslate vocab.tsv")
+            putExtra(Intent.EXTRA_TEXT, VocabStore.exportTsv(this@MainActivity))
+        }, "ส่งออกคำศัพท์"))
+        Toast.makeText(this, "รูปแบบ: ด้านหน้า<TAB>ด้านหลัง ใช้ Import ใน Anki ได้", Toast.LENGTH_LONG).show()
     }
 }
